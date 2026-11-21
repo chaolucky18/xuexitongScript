@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
-const source = ['quiz-core.cjs', 'submit-helper.cjs', 'learning-flow.cjs', 'review-assistant.js'].map(file =>
+const source = ['quiz-core.cjs', 'submit-helper.cjs', 'learning-flow.cjs', 'progress-watchdog.cjs', 'review-assistant.js'].map(file =>
     readFileSync(new URL(`../${file}`, import.meta.url), 'utf8').replace(/^module\.exports = .*;$/m, '')).join('\n');
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 function setup({ pending = false } = {}) {
@@ -41,7 +41,7 @@ function setup({ pending = false } = {}) {
     await wait(250); assert.equal(stats().submissions,0,'Stopping before submit must prevent it');
     w.document.querySelector('#xuexitong-script-start').click();
     assert.equal(panel.hidden,false);
-    assert.equal(intervals.size,2,'Restart must create exactly one set of polling timers');
+    assert.equal(intervals.size,3,'Restart must create exactly one set of polling timers');
     app.destroy(); w.close();
 }
 console.log('PASS: assistant opens with run, closes with stop, clears polling and restarts once');

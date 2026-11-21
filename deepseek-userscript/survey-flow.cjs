@@ -1,4 +1,4 @@
-function createSurveyFlow({root, core, isActive, getRule, isAutoSubmit, onHold, onStatus, onComplete, now = Date.now}) {
+function createSurveyFlow({root, core, isActive, getRule, isAutoSubmit, onHold, onStatus, onComplete, submissionGuard, now = Date.now}) {
     const titles = ['知识量（课程内容是否充实，有价值）', '趣味性（教学过程是否有趣，吸引人）',
         '教师参与（教师是否积极参与交流和互动）', '课程设计（课程是否合理，形式丰富）'];
     const section = () => {
@@ -74,6 +74,7 @@ function createSurveyFlow({root, core, isActive, getRule, isAutoSubmit, onHold, 
         (input || el).click();
     }
     function complete(entry, doc) {
+        submissionGuard?.confirm();
         phase = 'complete';
         if (doc) button(doc, '返回')?.click();
         onStatus('问卷已确认完成，继续下一小节。');
@@ -91,6 +92,9 @@ function createSurveyFlow({root, core, isActive, getRule, isAutoSubmit, onHold, 
         const doc = questionnaire(entry);
         onHold();
         if (taskDone(entry, doc)) { complete(entry, doc); return true; }
+        if (submissionGuard?.pending() && phase !== 'submitting') {
+            onStatus('上次问卷提交结果尚未确认，请核对平台结果。'); return true;
+        }
         if (phase === 'failed') return true;
         if (!phase) {
             phase = 'opening'; openedAt = now();
@@ -136,6 +140,7 @@ function createSurveyFlow({root, core, isActive, getRule, isAutoSubmit, onHold, 
             }
             phase = 'submitting'; submittedAt = now();
             onStatus('问卷答案校验通过，正在提交并等待平台确认…');
+            submissionGuard?.begin();
             submit.click();
         } catch (error) { onStatus(error.message); }
         return true;

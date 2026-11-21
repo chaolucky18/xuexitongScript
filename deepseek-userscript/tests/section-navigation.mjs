@@ -49,4 +49,29 @@ function setup({autoNavigate = false} = {}){
  doc.querySelector('#cur201 .posCatalog_name').onclick=()=>lessons++;
  p.nav.start();assert.equal(headers,0,'A group heading with a sibling UL must not be selected as the next lesson');assert.equal(lessons,1);p.close();
 }
+{
+ const p=setup();
+ const doc=p.w.document;
+ doc.querySelector('#coursetree').innerHTML=`<ul>
+  <li><div class="posCatalog_select posCatalog_active" id="cur101"><span class="posCatalog_name">Previous</span></div></li>
+  <li><div class="posCatalog_select" id="cur200"><span class="posCatalog_name" onclick="getTeacherAjax('course','200')">Parent lesson</span></div>
+   <ul><li><div class="posCatalog_select" id="cur201"><span class="posCatalog_name">Child quiz</span></div></li></ul>
+  </li></ul>`;
+ const visited=[];
+ for (const id of ['200','201']) {
+  doc.querySelector('#cur'+id+' .posCatalog_name').addEventListener('click',()=>{
+   visited.push(id);
+   p.w.history.replaceState({}, '', '?chapterId='+id);
+  });
+ }
+ p.nav.start();
+ assert.deepEqual(visited,['200'],'A parent with a learning action must run before its child quiz');
+ p.tick();
+ p.nav.start({supersedeArrived:true});
+ assert.deepEqual(visited,['200','201'],'A completed parent can proceed to its child');
+ p.nav.reset();
+ assert.equal(p.nav.start({targetId:'200'}),true,'A parent lesson must also be available for backfill');
+ assert.deepEqual(visited,['200','201','200']);
+ p.close();
+}
 console.log('PASS: failed click retries same target, waits for destination video, stop/manual navigation cancel, retries bounded');

@@ -38,3 +38,18 @@ assert.throws(() => core.validateAnswers(multiQuestions, [{ id: 1, letters: ['B'
 multi.querySelector('section').style.display = 'none';
 assert.equal(core.extractQuestions(multi).length, 0, 'Hidden questions must not be sent');
 console.log('PASS: multiple choice and hidden question handling');
+
+const pictured = page(`<section>
+    <h3>1.【多选题】哪些是危险品？</h3>
+    <p><img src="https://p.ananas.chaoxing.com/star3/origin/stem.png"></p>
+    <div class="before-after-checkbox"><span>A</span><div><img src="https://p.ananas.chaoxing.com/star3/origin/a.png"></div></div>
+    <div class="before-after-checkbox"><span>B</span><div><img src="https://p.ananas.chaoxing.com/star3/origin/b.png"></div></div>
+</section>`);
+const [picturedQuestion] = core.extractQuestions(pictured);
+assert.ok(picturedQuestion, 'Image-only option rows must count as a question');
+assert.deepEqual(picturedQuestion.images, ['https://p.ananas.chaoxing.com/star3/origin/stem.png']);
+assert.deepEqual(picturedQuestion.options.map(o => [o.letter, o.text, o.images[0]]), [
+    ['A', '', 'https://p.ananas.chaoxing.com/star3/origin/a.png'],
+    ['B', '', 'https://p.ananas.chaoxing.com/star3/origin/b.png'],
+]);
+console.log('PASS: image-only choices retain their option letters');

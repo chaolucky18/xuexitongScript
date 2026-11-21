@@ -5,9 +5,21 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { requestAnswers } from './deepseek-request.mjs';
 import core from './quiz-core.cjs';
+import { decodeFont } from './font-decoder.mjs';
 
 const allowedCourse = value => /^https:\/\/([a-z0-9-]+\.)*chaoxing\.com$/i.test(value || '');
 const escape = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const validImages = images => images === undefined || Array.isArray(images) &&
+    images.length <= 8 && images.every(core.isCourseImageUrl);
+function validQuestion(q, id) {
+    if (!q || q.id !== id || typeof q.question !== 'string' || !q.question.trim() || q.question.length > 500 ||
+        !validImages(q.images) || !Array.isArray(q.options)) return false;
+    if (q.type === '简答题') return q.options.length === 0;
+    return ['单选题', '多选题', '判断题'].includes(q.type) && q.options.length >= 2 && q.options.length <= 8 &&
+        q.options.every(o => o && /^[A-H]$/.test(o.letter) && typeof o.text === 'string' &&
+            o.text.length <= 500 && validImages(o.images) && (o.text.length > 0 || o.images?.length)) &&
+        new Set(q.options.map(o => o.letter)).size === q.options.length;
+}
 export function createService({ token, fetchImpl = fetch }) {
     let apiKey = '';
     let busy = false;
@@ -35,7 +47,7 @@ export function createService({ token, fetchImpl = fetch }) {
 <main><h1>DeepSeek 本机配置</h1><p class="ok">${apiKey ? '已连接 DeepSeek。可返回学习通查看答题助手。' : '请输入你的 DeepSeek 官方 API Key。'}</p>
 <p>${escape(message)}</p><form method="post" action="/configure"><input type="hidden" name="nonce" value="${setupNonce}">
 <label>DeepSeek API Key<input type="password" name="api_key" autocomplete="off" spellcheck="false" required placeholder="在这里粘贴 API Key"></label>
-<button type="submit">验证并连接</button></form><p>密钥仅保存在本机服务内存，关闭服务后清除。题干和选项会发送给 DeepSeek，调用可能计费。课程页可选择手动或自动提交，以答题助手开关为准。</p></main></html>`);
+<button type="submit">验证并连接</button></form><p>密钥仅保存在本机服务内存，关闭服务后清除。题干和选项（含题目图片）会发送给 DeepSeek，调用可能计费。课程页可选择手动或自动提交，以答题助手开关为准。</p></main></html>`);
     }
     const server = createServer(async (req, res) => {
         const port = server.address()?.port;
@@ -69,7 +81,19 @@ export function createService({ token, fetchImpl = fetch }) {
                     'Access-Control-Max-Age': '600', Vary: 'Origin' }); res.end(); return;
             }
             if (req.headers['x-xuexitong-token'] !== token) { json(res, 403, { error: '连接令牌不匹配，请重新导入配套脚本' }, origin); return; }
-            if (req.method === 'GET' && req.url === '/health') { json(res, 200, { ok: true, configured: Boolean(apiKey), model: 'deepseek-flash' }, origin); return; }
+            if (req.method === 'GET' && req.url === '/health') { json(res, 200, { ok: true, configured: Boolean(apiKey), model: 'deepseek-flash', writtenAnswers: true }, origin); return; }
+            if (req.method === 'POST' && req.url === '/decode-font') {
+                if (!String(req.headers['content-type'] || '').startsWith('application/json')) {
+                    json(res, 415, {error: '仅接受 JSON'}, origin); return;
+                }
+                try {
+                    const {font, characters} = JSON.parse(await body(req, 525_000));
+                    json(res, 200, {mapping: decodeFont(font, characters)}, origin);
+                } catch (_) {
+                    json(res, 422, {error: '未能完整还原题目字体，已暂停自动作答'}, origin);
+                }
+                return;
+            }
             if (req.method !== 'POST' || req.url !== '/answer') { json(res, 404, { error: '未找到接口' }, origin); return; }
             if (!apiKey) { json(res, 503, { error: '请先在本机配置页连接 API Key' }, origin); return; }
             if (busy) { json(res, 429, { error: '上一批题目仍在处理' }, origin); return; }
@@ -77,10 +101,11 @@ export function createService({ token, fetchImpl = fetch }) {
             busy = true;
             try {
                 const { questions } = JSON.parse(await body(req));
-                if (!Array.isArray(questions) || !questions.length || questions.length > 30 || !questions.every((q, i) =>
-                    q.id === i + 1 && ['单选题', '多选题', '判断题'].includes(q.type) && typeof q.question === 'string' && q.question.length > 0 && q.question.length <= 500 &&
-                    Array.isArray(q.options) && q.options.length >= 2 && q.options.length <= 8 && new Set(q.options.map(o => o.letter)).size === q.options.length &&
-                    q.options.every(o => /^[A-H]$/.test(o.letter) && typeof o.text === 'string' && o.text.length > 0 && o.text.length <= 500))) throw new Error('题目格式不正确');
+                if (!Array.isArray(questions) || !questions.length || questions.length > 30 ||
+                    !questions.every((q, i) => validQuestion(q, i + 1))) throw new Error('题目格式不正确');
+                const imageCount = questions.reduce((count, q) => count + (q.images?.length || 0) +
+                    q.options.reduce((total, option) => total + (option.images?.length || 0), 0), 0);
+                if (imageCount > 40) throw new Error('本次题目图片过多');
                 const signature = JSON.stringify(questions);
                 let answers = cache.get(signature)?.expires > Date.now() ? cache.get(signature).answers : null;
                 if (!answers) {

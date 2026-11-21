@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createService } from '../local-service.mjs';
 
-let calls = 0;
+let calls = 0, imageUrls = [];
 const testKey = 'test-only-secret-never-real';
 const server = createService({ token: 'test-local-token', fetchImpl: async (url, options) => {
     assert.equal(options.headers.Authorization, `Bearer ${testKey}`);
@@ -10,7 +10,13 @@ const server = createService({ token: 'test-local-token', fetchImpl: async (url,
     calls++;
     const request = JSON.parse(options.body);
     assert.equal(request.model, 'deepseek-flash');
-    return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '{"answers":[{"id":1,"letters":["B"]}]}' } }] }));
+    if (Array.isArray(request.messages[1].content)) {
+        imageUrls = request.messages[1].content.filter(part => part.type === 'image_url').map(part => part.image_url.url);
+    }
+    const answers = Array.isArray(request.messages[1].content) ? [{id: 1, letters: ['B']}] :
+        JSON.parse(request.messages[1].content).map(q => q.type === '简答题' ?
+            {id: q.id, text: '这是完整的简答。'} : {id: q.id, letters: ['B']});
+    return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({answers}) } }] }));
 } });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
@@ -39,5 +45,20 @@ try {
     payload.questions[0].question = 'x'.repeat(501);
     assert.equal((await answer()).status, 502);
     assert.equal(calls, 1, 'Reject invalid input before calling DeepSeek');
+    const picture = 'https://p.ananas.chaoxing.com/star3/origin/a.png';
+    payload.questions[0] = { id: 1, type: '单选题', question: '看图选择',
+        options: [{ letter: 'A', text: '', images: [picture] }, { letter: 'B', text: '其他' }] };
+    assert.equal((await answer()).status, 200);
+    assert.deepEqual(imageUrls, [picture]);
+    payload.questions[0].options[0].images = [picture + '?ticket=private'];
+    assert.equal((await answer()).status, 502);
+    assert.equal(calls, 2, 'Image URLs containing credentials must not reach DeepSeek');
+    payload.questions = [{id: 1, type: '简答题', question: '测试简答题', options: []}];
+    assert.deepEqual((await (await answer()).json()).answers, [{id: 1, text: '这是完整的简答。'}]);
+    payload.questions[0].options = [{letter: 'A', text: '无效选项'}];
+    assert.equal((await answer()).status, 502);
+    assert.equal(calls, 3, 'Reject multiple-choice fields on written questions');
+    assert.equal((await fetch(`${base}/decode-font`, {method: 'POST', headers: {...headers, 'Content-Type': 'application/json'},
+        body: JSON.stringify({font: 'AAAA', characters: '题目'})})).status, 422);
     console.log('PASS: local setup, origin/token checks, private key handling and answer cache');
 } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }

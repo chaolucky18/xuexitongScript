@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {JSDOM} from 'jsdom';
+const require = createRequire(import.meta.url);
+const core = require('../quiz-core.cjs');
+const createSubmission = require('../submit-helper.cjs');
+const dom = new JSDOM('<section><h3>判断题</h3><p>测试题目</p><label><input type="radio" name="q">A、对</label><label><input type="radio" name="q">B、错</label></section><button>提交</button>',
+ {url: 'https://mooc1.chaoxing.com/mycourse/studentstudy?chapterId=101'});
+const w = dom.window;
+w.Element.prototype.getClientRects = () => [{width: 100, height: 20}];
+let enabled = true, clicks = 0;
+const makeHelper = () => createSubmission({root: w.document, core, isEnabled: () => enabled, onStatus() {}});
+try {
+ const questions = core.extractQuestions(w.document);
+ const answers = [{id: 1, letters: ['A']}];
+ core.applyAnswers(questions, answers);
+ w.document.querySelector('button').onclick = () => {clicks++; enabled = false;};
+ const first = makeHelper();
+ await assert.rejects(first.submit(questions, answers, 'q'), /自动提交已关闭/);
+ assert.equal(first.hasUnconfirmedSubmission(), true);
+ enabled = true;
+ const reloaded = makeHelper();
+ await assert.rejects(reloaded.submit(questions, answers, 'q'), /上次提交结果尚未确认/);
+ assert.equal(clicks, 1, 'A fresh controller after reload must not duplicate the unresolved submission');
+ w.document.body.innerHTML = '<p>章节测验 本次成绩 100 分 我的答案 A</p>';
+ assert.equal(reloaded.completed(), true);
+ assert.equal(reloaded.hasUnconfirmedSubmission(), false, 'A platform result releases the submission guard');
+ w.history.replaceState({}, '', '?chapterId=102');
+ reloaded.recordSubmission();
+ w.history.replaceState({}, '', '?chapterId=103');
+ assert.equal(reloaded.hasUnconfirmedSubmission(), false, 'Submission records must be chapter-scoped');
+ w.history.replaceState({}, '', '?chapterId=102');
+ assert.equal(reloaded.hasUnconfirmedSubmission(), true);
+ w.document.body.innerHTML = '<video></video><div class="ans-videoquiz"><div class="tkTopic"><h3>判断题</h3><p>测试问题</p><label><input type="radio" name="q" checked>A、对</label><label><input type="radio" name="q">B、错</label><div class="tkTopic_oper"><button>提交</button><span class="spanNot">回答错误</span></div></div></div>';
+ const newerController = makeHelper();
+ const inline = core.extractQuestions(w.document);
+ assert.equal(inline.length, 1);
+ assert.equal(newerController.rejectedInlineAnswer(inline), null, 'A stale error does not release a current-format pending receipt');
+ assert.equal(newerController.hasUnconfirmedSubmission(), true);
+ console.log('PASS: uncertain submission persists across controller restart and clears only after a platform result');
+} finally {w.close();}

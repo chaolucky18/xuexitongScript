@@ -71,3 +71,20 @@ function response(body, status = 200) {
 }
 
 console.log('PASS: concise answer requests and automatic batch splitting avoid incomplete length responses');
+
+{
+    const stem = 'https://p.ananas.chaoxing.com/star3/origin/stem.png';
+    const picture = 'https://p.ananas.chaoxing.com/star3/origin/a.png';
+    const question = {...questions[0], images: [stem],
+        options: [{letter: 'A', text: '', images: [picture]}, {letter: 'B', text: '乙'}]};
+    await requestAnswers([question], 'test-key', async (_url, options) => {
+        const content = JSON.parse(options.body).messages[1].content;
+        assert.ok(Array.isArray(content), 'Pictures must be sent as image content, not text URLs');
+        assert.deepEqual(content.filter(block => block.type === 'image_url').map(block => block.image_url.url), [stem, picture]);
+        assert.match(content[2].text, /选项 A/);
+        return response({choices: [{finish_reason: 'stop', message: {
+            content: JSON.stringify({answers: [{id: 1, letters: ['A']}]}),
+        }}]});
+    });
+    console.log('PASS: DeepSeek receives the question and option images with their labels');
+}

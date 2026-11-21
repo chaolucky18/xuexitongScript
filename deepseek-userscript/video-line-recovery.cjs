@@ -1,4 +1,4 @@
-function createVideoLineRecovery({root, core, isActive, onStatus, now = Date.now}) {
+function createVideoLineRecovery({root, core, isActive, onStatus, getVideo, now = Date.now}) {
     const COOLDOWN_MS = 12000;
     let context = '';
     let attempted = new Set();
@@ -75,7 +75,9 @@ function createVideoLineRecovery({root, core, isActive, onStatus, now = Date.now
         return index;
     }
     function locate() {
+        const videoDoc = getVideo?.()?.ownerDocument;
         for (const doc of core.documents(root)) {
+            if (videoDoc && doc !== videoDoc) continue;
             const player = doc.defaultView?.videojs?.players?.video;
             if (!player) continue;
             const buttons = [...doc.querySelectorAll('input[name="ans-vjserrdisplay-opt"]')];
