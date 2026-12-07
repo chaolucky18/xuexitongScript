@@ -228,6 +228,120 @@ if (generic) return generic;
 return null;
 }
 
+// Video overlays use native inputs rather than chapter-test option cards.
+function videoQuiz() {
+for (const doc of courseDocuments()) {
+if (!doc.querySelector('video')) continue;
+const inputs = Array.from(doc.querySelectorAll('input[type="radio"],input[type="checkbox"]'))
+.filter((input) => visible(input) || Array.from(input.labels || []).some(visible));
+if (!inputs.length) continue;
+let card = inputs[0].parentElement;
+while (card && card !== doc.body) {
+const submit = findButton(card, '提交');
+if (submit) {
+const controls = inputs.filter((input) => card.contains(input));
+const kind = clean(card.innerText).match(/单选题|多选题|判断题/)?.[0];
+if (!kind || controls.length < 2 || controls.length > 8 ||
+controls.some((input) => input.disabled) || new Set(controls.map((input) => input.name)).size !== 1)
+throw new Error('视频弹题结构不明确，请运行 app.inspectVideoQuiz() 检查');
+const rows = controls.map((input) => {
+let row = Array.from(input.labels || []).find((label) => card.contains(label) && clean(label.textContent));
+if (!row) {
+row = input.parentElement;
+while (row && row !== card && !clean(row.textContent)) row = row.parentElement;
+}
+if (!row || row === card || row.querySelectorAll('input[type="radio"],input[type="checkbox"]').length > 1)
+throw new Error('无法独立识别视频题选项');
+return row;
+});
+const options = controls.map((element, i) => ({
+letter: String.fromCharCode(65 + i),
+text: clean(rows[i].textContent).replace(/^[A-H]\s*[.、．]\s*/, ''), element,
+}));
+const clone = card.cloneNode(true);
+const originals = Array.from(card.querySelectorAll('*'));
+const copies = Array.from(clone.querySelectorAll('*'));
+for (const element of [...rows, ...controls, submit]) copies[originals.indexOf(element)]?.remove();
+clone.querySelectorAll('script,style,video,button,input').forEach((el) => el.remove());
+const title = clean(clone.textContent).replace(/单选题|多选题|判断题/, '').trim();
+if (!title || title.length > 500 || options.some((o) => !o.text || o.text.length > 500) || card.querySelector('img,canvas'))
+throw new Error('视频题含图片或无法完整提取文字，请手动作答');
+return {kind, title, options, card, doc, submit};
+}
+card = card.parentElement;
+}
+throw new Error('视频题已出现，但未找到同一题目容器内的提交按钮');
+}
+return null;
+}
+
+let videoBusy = false;
+let videoFailed = false;
+const videoAttempts = new Set();
+const signatureOf = (q) => JSON.stringify([q.kind, q.title, q.options.map((o) => o.text)]);
+app.inspectVideoQuiz = () => {
+const q = videoQuiz();
+return q ? {type: q.kind, question: q.title, options: q.options.map(({letter,text}) => ({letter,text}))} : null;
+};
+app.retryVideoQuiz = () => { videoFailed = false; videoAttempts.clear(); };
+app._handleVideoQuiz = function () {
+if (stopped || videoBusy || videoFailed) return true;
+if (app._isChapterTest()) return false;
+let q;
+try { q = videoQuiz(); } catch (error) {
+videoFailed = true;
+console.error('视频互动题识别停止；请手动作答后执行 app.retryVideoQuiz()：', error);
+return true;
+}
+if (!q) return false;
+videoBusy = true;
+const signature = signatureOf(q);
+const pageUrl = location.href;
+const unchanged = () => {
+if (stopped || location.href !== pageUrl || !q.card.isConnected) throw new Error('页面已切换或脚本已停止，放弃旧答案');
+const current = videoQuiz();
+if (!current || current.card !== q.card || signatureOf(current) !== signature ||
+current.options.some((o, i) => o.element !== q.options[i].element)) throw new Error('视频题目已变化，放弃旧答案');
+};
+(async () => {
+if (videoAttempts.has(signature)) throw new Error('此视频题已提交过，不自动重复提交');
+await sleep(600);
+unchanged();
+console.log('检测到视频互动题，暂停播放恢复，正在调用 DeepSeek');
+const answers = validateAnswers([q], await askDeepSeek([q])).get(1);
+unchanged();
+for (const option of q.options) {
+const wanted = answers.includes(option.letter);
+if (option.element.checked !== wanted && (wanted || option.element.type === 'checkbox')) option.element.click();
+}
+await sleep(150);
+unchanged();
+if (q.options.some((o) => o.element.checked !== answers.includes(o.letter))) throw new Error('视频题选项未确认选中');
+videoAttempts.add(signature);
+q.submit.click();
+console.log('视频互动题已提交，等待结果', answers.join(','));
+let continued = false;
+for (let i = 0; i < 60; i++) {
+await sleep(500);
+if (stopped || location.href !== pageUrl) throw new Error('页面已切换或脚本已停止');
+if (!visible(q.card)) return;
+const text = clean(q.card.innerText);
+if (/回答错误|答错|回答不正确/.test(text)) throw new Error('平台提示答案错误，请手动核对');
+const next = findButton(q.card, '继续学习') || findButton(q.card, '继续播放');
+if (next && !continued) { next.click(); continued = true; }
+const current = videoQuiz();
+if (!current || signatureOf(current) !== signature) return;
+}
+throw new Error('提交后 30 秒仍未确认弹题消失，请手动核对');
+})().catch((error) => {
+if (!stopped) {
+videoFailed = true;
+console.error('视频互动题自动作答停止；处理后可执行 app.retryVideoQuiz()：', error);
+}
+}).finally(() => { videoBusy = false; });
+return true;
+};
+
 async function revealQuizQuestions() {
 const docs = courseDocuments();
 const submit = docs.map((doc) => findButton(doc, '提交')).find(Boolean);
@@ -437,6 +551,7 @@ app.play();
 }
 
 app.nextUnit = function () {
+if (this._handleVideoQuiz?.()) return;
 if (stopped || this._nextUnitPending) return;
 this._nextUnitPending = true;
 goToNextStep().catch((error) => {
@@ -586,6 +701,7 @@ this._checkVideoStatus();
 }, this.configs.videoCheckInterval);
 },
 _tryResumePlayback(reason) {
+if (this._handleVideoQuiz?.()) return;
 const now = Date.now();
 if (now - this._guardLastResumeTs < this.configs.guardResumeCooldownMs) {
 return;
@@ -607,6 +723,7 @@ console.error("静音恢复播放失败:", err);
 },
 _checkVideoStatus() {
 try {
+if (this._handleVideoQuiz?.()) return;
 const video = this._getVideoEl();
 if (!video) return;
 video.muted = true;
@@ -688,6 +805,7 @@ return;
 }
 this._isPlaying = true;
 this._videoEventHandle();
+if (this._handleVideoQuiz?.()) { this._startVideoMonitoring(); return; }
 try {
 el.muted = true;
 el.defaultMuted = true;
@@ -795,6 +913,7 @@ reenterVideoMode();
 });
 },
 _handlePlayError(error) {
+if (this._handleVideoQuiz?.()) return;
 console.error("播放错误详情:", error);
 const video = this._getVideoEl();
 if (video) {
