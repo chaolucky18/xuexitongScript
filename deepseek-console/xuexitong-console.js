@@ -179,10 +179,11 @@ if (text) found.set(letter, { letter, text, element: target });
 return Array.from(found.values()).sort((a, b) => a.letter.localeCompare(b.letter));
 }
 
-function extractQuestions() {
+function extractQuestions(roots = courseDocuments()) {
 const questions = [];
-for (const doc of courseDocuments()) {
-const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+for (const root of roots) {
+const doc = root.ownerDocument || root;
+const walker = doc.createTreeWalker(root.body || root, NodeFilter.SHOW_TEXT);
 const seenCards = new Set();
 let node;
 while ((node = walker.nextNode())) {
@@ -286,6 +287,7 @@ return q ? {type: q.kind, question: q.title, options: q.options.map(({letter,tex
 app.retryVideoQuiz = () => { videoFailed = false; videoAttempts.clear(); };
 app._handleVideoQuiz = function () {
 if (stopped || videoBusy || videoFailed) return true;
+if (sectionBusy || sectionFailed) return true;
 if (app._isChapterTest()) return false;
 let q;
 try { q = videoQuiz(); } catch (error) {
@@ -466,6 +468,20 @@ if (before === after && !checked) throw new Error(`第 ${i + 1} 题 ${letter} �
 }
 }
 
+function findTextSubmitDialog(doc) {
+// Some course dialogs have no dialog role or shared CSS class.
+const prompts = Array.from(doc.querySelectorAll('div,p,span'))
+.filter(el => visible(el) && /^(确认|确定)(提交|交卷)[？?！!。\s]*$/.test(clean(el.innerText)));
+for (const prompt of prompts) {
+let container = prompt.parentElement;
+for (let depth = 0; container && container !== doc.body && depth < 5; depth++, container = container.parentElement) {
+if (findButton(container, '取消') &&
+(findButton(container, '提交') || findButton(container, '确定') || findButton(container, '确认'))) return container;
+}
+}
+return null;
+}
+
 async function confirmSubmitDialog() {
 for (let i = 0; i < 20; i++) {
 if (stopped) throw new Error('脚本已停止');
@@ -474,13 +490,15 @@ Array.from(doc.querySelectorAll('#popok,[role="dialog"],[role="alertdialog"],.la
 const platformButton = dialogs.find((el) => el.id === 'popok' && visible(el));
 if (platformButton) {
 const message = clean(platformButton.ownerDocument.querySelector('#popcontent')?.innerText);
+if (/任务点未完成|还有任务/.test(message)) throw new Error('平台提示仍有未完成任务，不将其作为提交确认');
 if (/未作答|请选择|请作答|答完/.test(message) && !/确定提交|确认提交/.test(message))
 throw new Error(`平台拒绝提交：${message}`);
 console.log(`确认平台提交窗口：${message || '提交'}`);
 platformButton.click();
 return;
 }
-const dialog = dialogs.find((el) => el.id !== 'popok' && visible(el) && /提交|交卷/.test(clean(el.innerText)));
+const dialog = dialogs.find((el) => el.id !== 'popok' && visible(el) && /提交|交卷/.test(clean(el.innerText))) ||
+courseDocuments().map(findTextSubmitDialog).find(Boolean);
 if (dialog) {
 const confirm = findButton(dialog, '确定') || findButton(dialog, '确认') || findButton(dialog, '提交');
 if (!confirm) throw new Error('提交确认窗口未找到确认按钮');
@@ -510,12 +528,146 @@ if (elapsedHalfSeconds % 30 === 0) console.log(`成绩页仍在加载，已等�
 throw new Error('脚本已停止');
 }
 
+let sectionBusy = false;
+let sectionFailed = false;
+const submittedTasks = new WeakSet();
+const clickedLinks = new WeakSet();
+function taskRoots(card) {
+const roots = [card];
+const visit = (root, depth) => {
+if (depth > 4) return;
+for (const frame of root.querySelectorAll('iframe')) {
+try {
+if (frame.contentDocument?.body) {
+roots.push(frame.contentDocument.body);
+visit(frame.contentDocument.body, depth + 1);
+}
+} catch (_) { /* unavailable frames are not assumed complete */ }
+}
+};
+visit(card, 0);
+return roots;
+}
+function taskDone(card) {
+return card.classList.contains('ans-job-finished');
+}
+function sectionTasks() {
+return courseDocuments().flatMap(doc => Array.from(doc.querySelectorAll('.ans-attach-ct')))
+.filter(card => visible(card) && (card.querySelector('.ans-job-icon') || /任务点/.test(clean(card.innerText))))
+.map(card => {
+const roots = taskRoots(card);
+const link = roots.flatMap(root => Array.from(root.querySelectorAll('a[href]'))).find(a => {
+try {
+const url = new URL(a.getAttribute('href'), a.ownerDocument.baseURI);
+return /^https:\/\/([a-z0-9-]+\.)*chaoxing\.com$/i.test(url.origin) && url.pathname === '/course-ans/outlink/redirect';
+} catch (_) { return false; }
+});
+const quiz = roots.some(root => /题量\s*[:：]/.test(clean(root.innerText))) ||
+Boolean(card.querySelector('iframe[src*="/work/"]'));
+const type = link ? '外链' : quiz ? '随堂作业' :
+card.querySelector('iframe.ans-insertvideo-online') || roots.some(root => root.querySelector('video')) ? '视频' : '未知任务';
+return {card, roots, link, type, done: taskDone(card)};
+});
+}
+app.inspectSectionTasks = () => sectionTasks().map((task, i) => ({
+序号: i + 1, 类型: task.type, 完成: task.done,
+题数: task.type === '随堂作业' ? extractQuestions(task.roots).length : 0,
+有提交按钮: task.roots.some(root => findButton(root, '提交')),
+}));
+app.retrySectionTasks = () => { sectionFailed = false; app.nextUnit(); };
+function clickExternalTask(link) {
+// Keep site click handlers, but suppress navigation during this click only.
+const preventNavigation = event => event.preventDefault();
+const windows = [...new Set([PAGE, link.ownerDocument.defaultView])];
+const originals = windows.map(win => [win, win.open]);
+link.addEventListener('click', preventNavigation, true);
+try {
+for (const [win] of originals) win.open = () => null;
+link.click();
+} finally {
+link.removeEventListener('click', preventNavigation, true);
+for (const [win, open] of originals) win.open = open;
+}
+}
+
+async function completeSectionTasks() {
+const initialUrl = location.href;
+const check = () => {
+if (stopped || location.href !== initialUrl) throw new Error('页面已切换或脚本已停止，取消本节任务');
+};
+const pending = sectionTasks().filter(task => !task.done);
+for (const task of pending) {
+check();
+if (!task.card.isConnected) throw new Error('本节任务卡已重载，请重新检查');
+if (taskDone(task.card)) continue;
+if (task.type === '未知任务' || task.type === '视频') {
+for (let i = 0; i < 20 && !taskDone(task.card); i++) { await sleep(500); check(); }
+if (!taskDone(task.card)) throw new Error(`仍有未完成的${task.type}，已停止切节；可用 app.inspectSectionTasks() 检查`);
+continue;
+}
+task.card.scrollIntoView({block: 'center'});
+if (task.type === '外链') {
+if (clickedLinks.has(task.card)) throw new Error('外链已点击但尚未确认完成，请检查平台任务状态');
+if (!visible(task.link)) throw new Error('外链入口不可见，请先展开任务');
+clickedLinks.add(task.card);
+console.log('点击本节外链任务，等待平台更新任务状态');
+clickExternalTask(task.link);
+} else {
+if (submittedTasks.has(task.card)) throw new Error('随堂作业已提交，结果未确认，不重复提交');
+let questions = [], submit, lastSignature = '', stable = 0;
+for (let i = 0; i < 120; i++) {
+check();
+if (taskDone(task.card)) break;
+const roots = taskRoots(task.card);
+questions = extractQuestions(roots);
+const buttons = roots.map(root => findButton(root, '提交')).filter(Boolean);
+const counts = roots.map(root => clean(root.innerText).match(/题量\s*[:：]\s*(\d+)/)?.[1]).filter(Boolean);
+const signature = JSON.stringify(questions.map(q => [q.kind, q.title, q.options.map(o => o.text)]));
+stable = signature === lastSignature ? stable + 1 : 0;
+lastSignature = signature;
+if (questions.length && questions.length <= 30 && buttons.length === 1 && counts.length === 1 &&
+questions.length === Number(counts[0]) && stable >= 2) { submit = buttons[0]; break; }
+await sleep(500);
+}
+if (taskDone(task.card)) continue;
+if (!submit) throw new Error('随堂作业题量或提交按钮未完整识别，已停止');
+const signature = JSON.stringify(questions.map(q => [q.kind, q.title, q.options.map(o => o.text)]));
+const assertFresh = () => {
+check();
+const current = extractQuestions(taskRoots(task.card));
+if (!task.card.isConnected || !submit.isConnected || taskDone(task.card) ||
+JSON.stringify(current.map(q => [q.kind, q.title, q.options.map(o => o.text)])) !== signature ||
+current.some((q, i) => q.card !== questions[i].card)) throw new Error('随堂作业已变化，丢弃旧答案');
+};
+console.log(`识别到本节随堂作业 ${questions.length} 道题，调用 DeepSeek`);
+const answers = validateAnswers(questions, await askDeepSeek(questions));
+assertFresh();
+await selectAnswers(questions, answers);
+assertFresh();
+submittedTasks.add(task.card);
+submit.click();
+await confirmSubmitDialog();
+}
+for (let i = 0; i < 120 && !taskDone(task.card); i++) {
+await sleep(500); check();
+if (!task.card.isConnected) throw new Error('任务卡已替换，无法确认完成，请重新检查');
+}
+if (!taskDone(task.card)) throw new Error(`${task.type}操作后 60 秒仍未确认任务点完成，已停止切节`);
+console.log(`${task.type}任务点已完成`);
+}
+if (sectionTasks().some(task => !task.done)) throw new Error('页面仍有未完成任务，已停止切节');
+}
+
 async function goToNextStep() {
 if (stopped) throw new Error('脚本已停止');
+await completeSectionTasks();
 const next = findNextButton();
 if (!next) throw new Error('未找到页面下方的“下一节”按钮');
 app._nextUnitPending = true;
 const previousStep = app._currentStepTitle();
+const previousUrl = location.href;
+const previousFrame = document.querySelector('iframe[src*="/knowledge/cards"]');
+const previousSrc = previousFrame?.getAttribute('src');
 app._clearCheckInterval();
 app._videoEl = null;
 app._isPlaying = false;
@@ -524,15 +676,31 @@ console.log(`${previousStep || '当前学习步骤'}完成，点击页面“下�
 next.click();
 let currentStep = '';
 let stepReady = false;
+let handledReminder = false;
 for (let attempt = 0; attempt < 240; attempt++) {
 if (stopped) throw new Error('脚本已停止');
 await sleep(500);
+const goLearn = courseDocuments().map(doc => findButton(doc, '去学习')).find(Boolean);
+if (goLearn) {
+if (handledReminder) throw new Error('处理任务后仍提示未完成，已停止重复跳转');
+handledReminder = true;
+goLearn.click();
+await sleep(800);
+if (!sectionTasks().length) throw new Error('平台提示剩余任务，但未识别任务卡，请运行 app.inspectSectionTasks()');
+await completeSectionTasks();
+const retryNext = findNextButton();
+if (!retryNext) throw new Error('任务完成后未找到下一节');
+retryNext.click();
+continue;
+}
 currentStep = app._currentStepTitle();
+const frame = document.querySelector('iframe[src*="/knowledge/cards"]');
+const changed = location.href !== previousUrl || frame !== previousFrame || frame?.getAttribute('src') !== previousSrc;
 if (currentStep !== previousStep && currentStep === '章节测验') {
 stepReady = true;
 break;
 }
-if (currentStep !== previousStep && currentStep === '视频') {
+if ((currentStep !== previousStep || changed) && currentStep === '视频') {
 app._videoEl = null;
 if (app._getVideoEl()) {
 stepReady = true;
@@ -554,10 +722,14 @@ app.nextUnit = function () {
 if (this._handleVideoQuiz?.()) return;
 if (stopped || this._nextUnitPending) return;
 this._nextUnitPending = true;
+sectionBusy = true;
+this._isPlaying = false;
+this._clearCheckInterval();
 goToNextStep().catch((error) => {
 this._nextUnitPending = false;
+sectionFailed = true;
 console.error('切换下一学习步骤失败:', error);
-});
+}).finally(() => { sectionBusy = false; });
 };
 
 app.inspectQuiz = function () {
@@ -805,6 +977,7 @@ return;
 }
 this._isPlaying = true;
 this._videoEventHandle();
+if (el.ended) { this._isPlaying = false; this.nextUnit(); return; }
 if (this._handleVideoQuiz?.()) { this._startVideoMonitoring(); return; }
 try {
 el.muted = true;

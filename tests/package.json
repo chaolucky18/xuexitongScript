@@ -1,6 +1,6 @@
 {
   "private": true,
-  "scripts": { "test": "node --test video-quiz.test.cjs" },
+  "scripts": { "test": "node --test video-quiz.test.cjs section-tasks.test.cjs" },
   "devDependencies": { "jsdom": "31.0.1" },
   "engines": { "node": "^22.22.2 || ^24.15.0 || >=26.0.0" }
 }
