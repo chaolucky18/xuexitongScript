@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         学习通自动刷课脚本 V3 稳定版
 // @namespace    local.codex.xuexitong
-// @version      3.3.0
+// @version      3.3.5
 // @description  自动播放、自动切换下一节，并在页面结构异常时安全停止
 // @author       Codex
 // @match        *://mooc1.chaoxing.com/mycourse/studentstudy*
 // @match        *://*.chaoxing.com/mycourse/studentstudy*
+// @match        *://*.chaoxing.com/mooc-ans/mycourse/studentstudy*
 // @match        *://*.chaoxing.com/mooc2-ans/mycourse/studentstudy*
 // @run-at       document-idle
 // @grant        none
@@ -90,6 +91,7 @@
             run() {
                 console.log("%c=== 学习通自动刷课脚本 V3 优化版启动 ===", "color:#4CAF50;font-size:16px;font-weight:bold");
                 this._nextUnitPending = false;
+                this._videoCompletionHandled = false;
                 this._chapterAdvanceTimes = 0;
                 this._getTreeContainer();
                 this._initCellData();
@@ -108,6 +110,42 @@
                 this._clearCheckInterval();
                 console.log("%c=== 准备切换到下一小节 ===", "color:#2196F3;font-size:14px");
                 try {
+                    // The course tree is re-rendered by newer Chaoxing pages.  Looking
+                    // up the next item from the live, flat DOM list is more reliable
+                    // than carrying chapter/section indexes across that render.
+                    const lessonLinks = Array.from(document.querySelectorAll(
+                        '#coursetree [id^="cur"] a[href^="javascript:getTeacherAjax("]'
+                    ));
+                    if (lessonLinks.length) {
+                        const chapterId = new URLSearchParams(location.search).get('chapterId');
+                        const currentIndex = chapterId ? lessonLinks.findIndex(link =>
+                            link.closest('[id^="cur"]')?.id === `cur${chapterId}`
+                        ) : -1;
+                        const nextLink = currentIndex >= 0 ? lessonLinks[currentIndex + 1] : null;
+                        if (!nextLink) {
+                            this._nextUnitPending = false;
+                            console.warn('未能确认下一节，已停止自动切换。');
+                            return;
+                        }
+                        this.playCurrentIndex(nextLink);
+                        return;
+                    }
+                    const courseNodes = this._getCourseNodes();
+                    const currentNode = this._getCurrentCourseNode(courseNodes);
+                    const currentIndex = currentNode ? courseNodes.index(currentNode) : -1;
+                    if (currentIndex >= 0) {
+                        const nextNode = courseNodes.get(currentIndex + 1);
+                        if (!nextNode) {
+                            this._nextUnitPending = false;
+                            console.log("%c==============本课程学习完成了==============", "color:#4CAF50;font-size:16px;font-weight:bold");
+                            return;
+                        }
+                        console.log(`%c切换到下一小节: ${currentIndex + 2}/${courseNodes.length}`, "color:#FF9800");
+                        this.playCurrentIndex(nextNode);
+                        return;
+                    }
+
+                    console.warn('%c未从实时目录找到当前高亮项，尝试旧版索引导航', 'color:#FF9800');
                     const el = this._getTreeContainer();
                     const cells = el.children("ul").children("li");
                     const nCells = $(cells.get(this._cellData.currentCellIndex)).find('.posCatalog_select:not(.firstLayer)');
@@ -196,10 +234,12 @@
                         }
                     }
 
-                    if (video.ended && this._isPlaying) {
-                        console.log("%c检测到视频结束，准备切换下一个...", "color:#9C27B0");
-                        this._isPlaying = false;
-                        setTimeout(() => this.nextUnit(), 1000);
+                    const duration = Number(video.duration || 0);
+                    const currentTime = Number(video.currentTime || 0);
+                    const reachedNaturalEnd = video.ended ||
+                        (Number.isFinite(duration) && duration > 0 && currentTime >= duration - 1);
+                    if (reachedNaturalEnd) {
+                        this._completeVideoAndAdvance(video.ended ? 'ended' : 'near-end');
                     }
                 } catch (e) {
                     console.error("视频状态检查失败:", e);
@@ -213,6 +253,7 @@
             _guardLastTime: 0,
             _guardLastWallTs: 0,
             _guardLastResumeTs: 0,
+            _videoCompletionHandled: false,
             async play() {
                 try {
                     const el = this._getVideoEl();
@@ -383,6 +424,7 @@
             },
             playCurrentIndex(nCell) {
                 this._nextUnitPending = false;
+                this._videoCompletionHandled = false;
                 if (!nCell) {
                     const el = this._getTreeContainer();
                     const cells = el.children("ul").children("li");
@@ -391,14 +433,16 @@
                 }
 
                 const $nCell = $(nCell);
-                const clickableSpan = $nCell.find(".posCatalog_name")[0];
-                if (!clickableSpan) {
+                const clickableEl = $nCell.find(".posCatalog_name, [title]").filter(function () {
+                    return Boolean(this.onclick || this.getAttribute('href') || $(this).hasClass('posCatalog_name'));
+                }).get(0) || nCell;
+                if (!clickableEl) {
                     console.error("%c===========找不到可点击的课程节点，播放下一个视频失败==============", "color:#F44336");
                     return;
                 }
 
-                console.log(`%c点击切换到: ${$(clickableSpan).attr('title') || '未知标题'}`, "color:#2196F3");
-                $(clickableSpan).click();
+                console.log(`%c点击切换到: ${$(clickableEl).attr('title') || $(clickableEl).text().trim() || '未知标题'}`, "color:#2196F3");
+                clickableEl.click();
                 this._videoEl = null;
                 this._isPlaying = false;
 
@@ -441,6 +485,51 @@
                 }
 
                 console.log(`%c课程信息: ${this._cellData.cells}章, ${this._cellData.nCells}节, 当前: 第${this._cellData.currentCellIndex + 1}章第${this._cellData.currentNCellIndex + 1}节`, "color:#607D8B");
+            },
+            _getCourseNodes() {
+                const el = this._getTreeContainer();
+                let nodes = el.find('.posCatalog_select:not(.firstLayer)');
+
+                // Compatibility with the current catalogue markup while keeping the
+                // old selector as the preferred, narrow match.
+                if (!nodes.length) {
+                    nodes = el.find('[class*="posCatalog_"]').filter(function () {
+                        const $node = $(this);
+                        const hasTitle = $node.find('.posCatalog_name, [title]').length > 0;
+                        const isHeading = $node.hasClass('firstLayer') || $node.children('ul').length > 0;
+                        return hasTitle && !isHeading;
+                    });
+                }
+
+                return nodes.filter(function () {
+                    return $(this).find('.posCatalog_name, [title]').length > 0;
+                });
+            },
+            _getCurrentCourseNode(nodes) {
+                const candidates = nodes || this._getCourseNodes();
+                const directMatch = candidates.filter(function () {
+                    const $node = $(this);
+                    return $node.hasClass('posCatalog_active') ||
+                        $node.attr('aria-current') === 'true';
+                }).get(0);
+                if (directMatch) return directMatch;
+
+                // On the current page the active class can be placed on a child of
+                // the clickable course row. Walk upward from that exact child and
+                // return the nearest candidate; checking every descendant made an
+                // enclosing row look active and caused the current lesson to reload.
+                const activeChild = this._getTreeContainer()
+                    .find('.posCatalog_active, [aria-current="true"]')
+                    .get(0);
+                if (!activeChild) return null;
+
+                const candidateSet = new Set(candidates.toArray());
+                let cursor = activeChild;
+                while (cursor && cursor !== document) {
+                    if (candidateSet.has(cursor)) return cursor;
+                    cursor = cursor.parentElement;
+                }
+                return null;
             },
             _getTreeContainer() {
                 if (!this._treeContainerEl) {
@@ -520,9 +609,15 @@
             _handleVideoEnded(e) {
                 const title = this._cellData.currentVideoTitle;
                 console.warn(`%c============'${title}' 播放完成=============`, "color:#4CAF50;font-weight:bold");
+                this._completeVideoAndAdvance('ended-event');
+            },
+            _completeVideoAndAdvance(reason) {
+                if (this._videoCompletionHandled) return;
+                this._videoCompletionHandled = true;
                 this._isPlaying = false;
                 this._clearCheckInterval();
-                setTimeout(() => this.nextUnit(), 1000);
+                console.log(`%c确认视频已到末尾(${reason})，等待平台保存进度后切换下一课`, "color:#9C27B0");
+                setTimeout(() => this.nextUnit(), 2500);
             },
             _handleVideoLoaded(e) {
                 console.log(`%c============视频加载完成=============`, "color:#2196F3");
